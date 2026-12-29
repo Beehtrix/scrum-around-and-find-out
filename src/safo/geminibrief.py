@@ -608,6 +608,7 @@ def _scan_line(
     materials: list[str],
     budget: list[int],
     runtime_scan: bool,
+    prose: bool,
 ) -> None:
     norm, clean, low, pre_low, pre_raw = _views(line)
     found = MATERIAL.match(clean)
@@ -648,6 +649,10 @@ def _scan_line(
     if _commands(norm, number, steps, budget):
         return
     # no plain command: a name or a command built at run time (an expansion, a glob, printf) beside an action word
+    # In a quoted guard report, the brackets around a multiword rule annotation
+    # are punctuation. Keep its entire content visible to the wild-token check.
+    if prose and "coordination text blocked (" in norm:
+        norm = re.sub(r"(?<= )\[(rule gemini-paid, matched: [a-zA-Z0-9 .,():-]+)\](?=\))", r"\1", norm)
     tokens = _lex(norm) or []
     values: list[str] = []
     raws: list[str] = []
@@ -749,7 +754,97 @@ _BM_ENTRY = re.compile(r"(?<![\w-])-[a-ln-z]*+m ?=? ?" + _BM_DOT + r"(?![\w-])")
 _BM_SCRIPT = re.compile(_BM_PY + _BM_OPTS + r"\s+\S*safo/broker/client\.py")
 _BM_LOCAL = re.compile(_BM_PY + _BM_OPTS + r"\s+(?:\S*/)?client\.py")  # a script named client.py, run beside the broker
 _BM_ANY_M = re.compile(r"(?<![\w-])-[a-ln-z]*+m ?=? ?(?:\w+\.)*client(?![\w.-])")  # -m whose last part is client
-_BM_DYNAMIC = re.compile(r"runpy|importlib|__import__|import_module|run_module|run_path|(?<![\w-])(?:exec|eval)\s*\(")
+_BM_DYNAMIC = re.compile(
+    # Exclude `importlib.metadata` from the broad `importlib` match here; `broker_module_route` validates
+    # `importlib.metadata` via `_is_safe_metadata_inspection` when `safo` is named, and blocks `importlib`
+    # entry-point loading via `_has_metadata_entrypoint_load` even without a literal `safo` (other non-`safo`
+    # dynamic imports remain outside the `broker_module_route` scope).
+    r"runpy|importlib(?!\.metadata\b)"
+    r"|__import__|import_module|run_module|run_path|(?<![\w-])(?:exec|eval)\s*\("
+)
+_BM_METADATA_RE = re.compile(r"(?<![\w.-])importlib\.metadata(?![\w-])")
+_BM_METADATA_EP_RE = re.compile(r"(?<![a-z0-9-])entry_?points?(?![a-z0-9-])")
+_BM_METADATA_EP_EXEC_RE = re.compile(
+    r"(?<![a-z0-9-])(?:load|getattr|vars|operator|attrgetter|methodcaller|exec|eval)(?![a-z0-9-])"
+    r"|(?<![\w])__(?!pycache__\b)[a-z0-9_]*"
+    r"|\._"
+)
+_BM_METADATA_SAFE_ATTRS = frozenset(
+    {
+        "distribution",
+        "distributions",
+        "version",
+        "metadata",
+        "files",
+        "requires",
+        "packages_distributions",
+        "packagenotfounderror",
+    }
+)
+_BM_METADATA_ALLOWED_MODULES = frozenset({"importlib.metadata", "json"})
+_BM_METADATA_SAFE_FILES = frozenset(
+    {
+        "direct_url.json",
+        "metadata",
+        "record",
+        "wheel",
+        "installer",
+        "top_level.txt",
+        "requested",
+    }
+)
+_BM_METADATA_SAFE_CALLS = _BM_METADATA_SAFE_ATTRS | frozenset(
+    {
+        "print",
+        "str",
+        "repr",
+        "len",
+        "list",
+        "dict",
+        "bool",
+        "int",
+        "read_text",
+        "get",
+        "items",
+        "keys",
+        "values",
+        "get_all",
+        "loads",
+        "dumps",
+    }
+)
+_BM_METADATA_UNSAFE = re.compile(
+    r"(?<![a-z0-9-])(?:"
+    r"entry_?points?|load|meta_?path|finder|discover|resolvers?"
+    r"|exec|eval|pydoc|pkgutil|zipimport|codeop|pdb|bdb|timeit|doctest|help|copyright|credits|license|exit|quit"
+    r"|getattr|setattr|delattr|hasattr|vars|globals|locals|dir|type|compile|breakpoint|open|input"
+    r"|map|filter|reduce|apply|super|object|memoryview|chr|ord|bytes|bytearray|fromhex|decode"
+    r"|base64|codecs|marshal|pickle|ctypes|builtins|operator|attrgetter|methodcaller|inspect|functools"
+    r"|sys|os|subprocess|shutil|pty|popen|system|spawn|execv|execve|execl"
+    r"|def|class|lambda|for|while|with|try|except|finally|raise|yield|del|global|nonlocal|assert|async|await|match|case"
+    r")(?![a-z0-9-])"
+    r"|(?<![\w])__(?!pycache__\b)[a-z0-9_]*"
+    r"|\._"
+    r"|\bimport\s*\*"
+)
+_BM_METADATA_PY_CMD = re.compile(
+    r"^\s*(?:\S*/)?python[\d.]*(?:\s+-[qsSEIOu]+)*\s+-c\s+(.+?)"
+    r"(?:\s+[0-9]*>&[0-9]+|\s+[0-9]*>\s*/dev/null)*\s*$"
+)
+_BM_METADATA_NON_PY_BAD = re.compile(
+    r"[()\[\];$`@]|(?<!>)&|\b(?:import|from|python[\d.]*|runpy|eval|exec|bash|sh|zsh|dash|xargs)\b"
+)
+_BM_METADATA_PY_BAD = re.compile(r"[$`@&<>]|:=|<<|[)\]]\s*\(")
+_BM_METADATA_SEG_SPLIT = re.compile(r"\s*(?:&&|\|\||\|)\s*")
+_BM_IDENT = re.compile(r"[a-z_][a-z0-9_]*")
+_BM_IMPORT_ITEM = re.compile(r"\s*([a-z_][a-z0-9_.]*)(?:\s+as\s+([a-z_][a-z0-9_]*))?\s*")
+_BM_FROM_ITEM = re.compile(r"\s*([a-z_][a-z0-9_]*)(?:\s+as\s+([a-z_][a-z0-9_]*))?\s*")
+_BM_ATTR_CALL = re.compile(r"\.([a-z_][a-z0-9_]*)\s*\(")
+_BM_ANY_CALL = re.compile(r"([a-z_][a-z0-9_]*)\s*\(")
+_BM_ASSIGN_STMT = re.compile(r"([a-z_][a-z0-9_]*)\s*=\s*(.+)")
+_BM_DOTTED_CHAIN = re.compile(r"[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*|\[[a-z0-9_.-]+\])+")
+_BM_CALL_HEAD = re.compile(r"([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*)\(")
+_BM_CALL_TAIL = re.compile(r"(?:\.[a-z_][a-z0-9_]*|\[[a-z0-9_.-]+\])*")
 _BM_IMPORT = re.compile(
     r"(?<![\w.-])(?:import|from)\s+" + _BM_DOT + r"(?![\w-])"
     r"|(?<![\w.-])from\s+safo\.broker\s+import\s+[^;\n]*?(?<![\w-])client(?![\w-])"
@@ -849,6 +944,227 @@ def has_route_hint(text: str) -> bool:
     return any(h in flat for h in _ROUTE_HINTS)
 
 
+def _single_paren_group(text: str, open_idx: int) -> int | None:
+    """Return the index of the `)` matching `text[open_idx] == '('`, or None if unmatched."""
+    if open_idx < 0 or open_idx >= len(text) or text[open_idx] != "(":
+        return None
+    depth = 0
+    for idx in range(open_idx, len(text)):
+        ch = text[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return idx
+    return None
+
+
+def _safe_metadata_stmt(stmt: str, forbidden_lhs: frozenset[str]) -> bool:
+    """Accept only closed `print(...)` calls or single-identifier assignments to a call/attribute chain."""
+    if stmt.startswith("print("):
+        return _single_paren_group(stmt, 5) == len(stmt) - 1
+    assign = _BM_ASSIGN_STMT.fullmatch(stmt)
+    if assign is None:
+        return False
+    lhs, rhs = assign.group(1), assign.group(2).strip()
+    if lhs in forbidden_lhs or "=" in rhs:
+        return False
+    if _BM_DOTTED_CHAIN.fullmatch(rhs) is not None:
+        return True
+    head = _BM_CALL_HEAD.match(rhs)
+    if head is None:
+        return False
+    close = _single_paren_group(rhs, head.end() - 1)
+    return close is not None and _BM_CALL_TAIL.fullmatch(rhs[close + 1 :]) is not None
+
+
+def _safe_metadata_py_body(body: str, tick: Callable[[], None]) -> bool:
+    """Validate one single-line Python `-c` body against the closed metadata inspection allowlist."""
+    tick()
+    if _BM_METADATA_PY_BAD.search(body):
+        return False
+    depth = 0
+    for ch in body:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+    if depth != 0:
+        return False
+    raw_stmts = [s.strip() for s in body.split(";") if s.strip()]
+    if not raw_stmts:
+        return False
+    meta_aliases: set[str] = set()
+    unaliased_meta = False
+    from_locals: set[str] = set()
+    non_imports: list[str] = []
+    for stmt in raw_stmts:
+        tick()
+        from_match = re.fullmatch(r"from\s+importlib\.metadata\s+import\s+(.+)", stmt)
+        if from_match is not None:
+            items_text = from_match.group(1).strip()
+            if items_text.startswith("(") and items_text.endswith(")"):
+                items_text = items_text[1:-1]
+            items = items_text.split(",")
+            if not items:
+                return False
+            for item in items:
+                parsed = _BM_FROM_ITEM.fullmatch(item)
+                if parsed is None or parsed.group(1) not in _BM_METADATA_SAFE_ATTRS:
+                    return False
+                from_locals.add(parsed.group(2) or parsed.group(1))
+            continue
+        imp_match = re.fullmatch(r"import\s+(.+)", stmt)
+        if imp_match is not None:
+            items = imp_match.group(1).split(",")
+            if not items:
+                return False
+            for item in items:
+                parsed = _BM_IMPORT_ITEM.fullmatch(item)
+                if parsed is None or parsed.group(1) not in _BM_METADATA_ALLOWED_MODULES:
+                    return False
+                if parsed.group(1) == "importlib.metadata":
+                    alias = parsed.group(2)
+                    if alias is not None:
+                        if alias in meta_aliases or not _BM_IDENT.fullmatch(alias):
+                            return False
+                        meta_aliases.add(alias)
+                    else:
+                        unaliased_meta = True
+            continue
+        if re.search(r"\b(?:import|from)\b", stmt):
+            return False
+        non_imports.append(stmt)
+    if not (meta_aliases or unaliased_meta or from_locals) or not non_imports:
+        return False
+    allowed_calls = _BM_METADATA_SAFE_CALLS | from_locals
+    forbidden_lhs = (
+        allowed_calls
+        | frozenset(meta_aliases)
+        | frozenset({"importlib", "json", "direct_url", "top_level"})
+        | _BM_METADATA_SAFE_FILES
+    )
+    alias_uses = {alias: 0 for alias in meta_aliases}
+    from_uses = {local: 0 for local in from_locals}
+    unaliased_uses = 0
+    metadata_calls = 0
+    for stmt in non_imports:
+        tick()
+        if not _safe_metadata_stmt(stmt, forbidden_lhs):
+            return False
+        for idx, ch in enumerate(stmt):
+            if ch != "(":
+                continue
+            prev = stmt[:idx].rstrip()
+            if prev and prev[-1] not in "([,=:+*-" and not (prev[-1].isalnum() or prev[-1] == "_"):
+                return False
+        for call in _BM_ANY_CALL.finditer(stmt):
+            tick()
+            callee = call.group(1)
+            if callee not in allowed_calls:
+                return False
+            if callee == "read_text":
+                close = _single_paren_group(stmt, call.end() - 1)
+                if close is None or stmt[call.end() : close].strip() not in _BM_METADATA_SAFE_FILES:
+                    return False
+            prefix = stmt[: call.start()].rstrip()
+            if callee in from_locals and not prefix.endswith("."):
+                from_uses[callee] += 1
+                metadata_calls += 1
+        for m in _BM_METADATA_RE.finditer(stmt):
+            tick()
+            if not unaliased_meta:
+                return False
+            attr = _BM_ATTR_CALL.match(stmt, m.end())
+            if attr is None or attr.group(1) not in _BM_METADATA_SAFE_ATTRS:
+                return False
+            unaliased_uses += 1
+            metadata_calls += 1
+        for alias in meta_aliases:
+            tick()
+            pattern = re.compile(rf"(?<![\w.-]){re.escape(alias)}(?![\w])")
+            for use in pattern.finditer(stmt):
+                tick()
+                attr = _BM_ATTR_CALL.match(stmt, use.end())
+                if attr is None or attr.group(1) not in _BM_METADATA_SAFE_ATTRS:
+                    return False
+                alias_uses[alias] += 1
+                metadata_calls += 1
+    if metadata_calls < 1:
+        return False
+    if unaliased_meta and unaliased_uses < 1:
+        return False
+    if any(count < 1 for count in alias_uses.values()):
+        return False
+    return all(count >= 1 for count in from_uses.values())
+
+
+def _is_safe_metadata_inspection(views: Sequence[str], tick: Callable[[], None]) -> bool:
+    """Return True only when every view is a single-line command whose sole Python `-c` segment imports only
+    `importlib.metadata` (and optionally `json`), invokes at least one allowlisted metadata helper with no unused
+    metadata imports or aliases, calls only allowlisted functions/methods, and contains no disallowed execution,
+    reflection, private/dunder, compound-statement, or broker tokens. Fail closed on any over-cap, multiline, or
+    unrecognized form.
+    """
+    tick()
+    if not views or len(views) > 2:
+        return False
+    for v in views:
+        tick()
+        if len(v) > LINE_CAP or "\n" in v:
+            return False
+        flat = _flat_paths(_compact(_strip(v)))
+        if _BM_METADATA_UNSAFE.search(flat):
+            return False
+        if _BM_WORDS[1].search(flat) and _BM_WORDS[2].search(flat):
+            return False
+        segments = _BM_METADATA_SEG_SPLIT.split(flat)
+        py_count = 0
+        for seg in segments:
+            tick()
+            seg = seg.strip()
+            if not seg:
+                return False
+            if _BM_PY_RE.search(seg) or "importlib.metadata" in seg:
+                py_count += 1
+                if py_count > 1:
+                    return False
+                match = _BM_METADATA_PY_CMD.fullmatch(seg)
+                if match is None or not _safe_metadata_py_body(match.group(1), tick):
+                    return False
+            elif _BM_METADATA_NON_PY_BAD.search(seg):
+                return False
+        if py_count != 1:
+            return False
+    return True
+
+
+def _has_metadata_entrypoint_load(views: Sequence[str], tick: Callable[[], None]) -> bool:
+    """Return True when `importlib` appears beside `EntryPoint`/`entry_points` and dynamic loading or reflection
+    anywhere across `views`, even without a literal `safo` hint. Fail closed on over-cap or line-budget overflow.
+    """
+    tick()
+    if len(views) > MAX_ROUTE_LINES:
+        return True
+    has_ep = False
+    has_exec = False
+    for v in views:
+        tick()
+        if len(v) > LINE_CAP:
+            return True
+        flat = _flat_paths(_compact(_strip(v)))
+        if not has_ep and _BM_METADATA_EP_RE.search(flat):
+            has_ep = True
+        if not has_exec and _BM_METADATA_EP_EXEC_RE.search(flat):
+            has_exec = True
+        if has_ep and has_exec:
+            return True
+    return False
+
+
 def broker_module_route(views: Sequence[str], tick: Callable[[], None] | None = None) -> bool:
     """True when these lines (cleaned lower-case views, one per line, of a brief or of one Bash command) run the broker
     client module directly or build the command that would, so that it cannot be read. Every bound fails closed: a
@@ -859,6 +1175,7 @@ def broker_module_route(views: Sequence[str], tick: Callable[[], None] | None = 
     step = tick if tick is not None else (lambda: None)
     step()
     short: list[str] = []
+    any_over_cap = False
     for v in views:
         step()
         flat = _flat_paths(_compact(_strip(v)))
@@ -866,6 +1183,7 @@ def broker_module_route(views: Sequence[str], tick: Callable[[], None] | None = 
         if len(v) > LINE_CAP:
             if hinted:
                 return True  # not read, and a route hint is in it in some spelling: refused, not skipped
+            any_over_cap = True
             continue
         if hinted:
             short.append(flat)
@@ -878,8 +1196,17 @@ def broker_module_route(views: Sequence[str], tick: Callable[[], None] | None = 
     if "broker" in whole and any(_BM_ANY_M.search(v) for v in short):
         return True  # `-m x.y.client`, `-m client` beside the broker: the module by any leading parts
     step()
-    if _BM_WORDS[0].search(whole) and _BM_DYNAMIC.search(whole) and (_BM_PY_RE.search(whole) or "runpy" in whole):
-        return True  # an import decided at run time, in a command that names safo: the name may be built from parts
+    if _BM_WORDS[0].search(whole) and (_BM_PY_RE.search(whole) or "runpy" in whole):
+        if _BM_DYNAMIC.search(whole):
+            return True  # an import decided at run time, in a command that names safo: the name may be built from parts
+        if _BM_METADATA_RE.search(whole) and (any_over_cap or not _is_safe_metadata_inspection(views, step)):
+            return True
+    if (
+        "importlib" in whole
+        and (_BM_PY_RE.search(whole) or "runpy" in whole)
+        and (any_over_cap or _has_metadata_entrypoint_load(views, step))
+    ):
+        return True
     step()
     if all(w.search(whole) for w in _BM_WORDS[:2]) and any(_expanded(v) for v in short):
         return True  # `python3 -m $1$2` while `safo` and `broker` are named: the module is built at run time
@@ -1619,6 +1946,11 @@ def _adjacent_length(norm: str) -> int:
     # #1177: the backtick count and the escaped-backtick test are kept incrementally, so the scan stays linear.
     has_escaped_tick = "\\`" in norm
     total_ticks = norm.count("`")
+    bold_label = (
+        re.match(r"\s*(?:[-*+] )?\*\*`", norm)
+        if total_ticks % 2 == 0 and all(kind == -1 for _, _, kind in spans)
+        else None
+    )
     ticks_before = 0
     cursor = 0
     for word in re.finditer(r"(?<![\w-])--\S*", norm):
@@ -1632,6 +1964,16 @@ def _adjacent_length(norm: str) -> int:
         # Sentence punctuation or closing brackets may follow the closing backtick (`agy --help`, (`--root`)).
         # Guard against real subshell command substitution (`$BIN --pa`) by refusing closing )/] when the span
         # before the option contains shell expansion/wild characters.
+        # A bold Markdown label may end with a code span and a colon.
+        if (
+            opened
+            and bold_label
+            and "**" not in norm[bold_label.end() : word.start()]
+            and re.fullmatch(r"--[a-zA-Z0-9-]+`:?\*\*", text)
+        ):
+            open_idx = norm.rfind("`", 0, word.start())
+            if _codespan_body_safe(norm[open_idx + 1 : word.start()]):
+                text = text[:-2]
         closing = re.fullmatch(r"(--[^`]*)`([.,;:!?)\]]*)", text)
         if closing is None and opened and total_ticks % 2 == 0 and all(kind == -1 for _, _, kind in spans):
             # A semicolon can separate a closed span from a numeric prose result with no space.
@@ -2017,7 +2359,7 @@ def _findings(
                 if "generativelanguage" in line.lower() or "genai" in line.lower():
                     flags.setdefault("vendor", number)
             continue
-        _scan_line(number, line, steps, flags, materials, budget, runtime_scan)
+        _scan_line(number, line, steps, flags, materials, budget, runtime_scan, prose)
     _scan_broker_module(lines, steps, tick)
     if "vendor" in flags:
         steps.append(

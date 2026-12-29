@@ -1140,6 +1140,111 @@
    "expect": "deny",
    "why": "non-prose span mixed with a result-closing span stays blocked (#1297, 2A-1)",
    "text": "$BIN --paid `; 7 failed`\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-allow-1293-bold-codespan-label",
+   "kind": "brief",
+   "expect": "allow",
+   "why": "bold Markdown label ending in a benign code span with an option flag is prose (#1293)",
+   "text": "- **`shared/rules.md` and `bin/gen-rules --check`:** `~/project/rules.md` exists.\n"
+  },
+  {
+   "id": "b-deny-1293-bold-codespan-real-cmd",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "real paid Gemini command after a bold Markdown code-span label stays blocked (#1293)",
+   "text": "- **`shared/rules.md` and `bin/gen-rules --check`:** {WRAP} ask --paid --model m --prompt-file p.md\n{PUBLIC}\n"
+  },
+  {
+   "id": "b-deny-1293-bold-codespan-expansion-paid",
+   "kind": "brief",
+   "expect": "deny",
+   "why": "shell expansion with --paid beside a bold-closing code span stays blocked (#1293)",
+   "text": "$BIN --paid `bin/gen-rules --check`:**\n{PUBLIC}\n"
+  },
+  {
+   "id": "s-allow-1293-importlib-metadata-inspect",
+   "kind": "shell",
+   "expect": "allow",
+   "why": "read-only importlib.metadata inspection of installed safo package is not a dynamic broker import (#1293)",
+   "text": "/opt/safo/bin/python -c \"import importlib.metadata as m, json; d = m.distribution('safo'); print(d.version)\" && diff -rq /opt/safo/lib/site-packages/safo src/safo"
+  },
+  {
+   "id": "s-deny-1293-importlib-metadata-plus-dynamic-import",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "importlib.metadata does not exempt a dynamic importlib.import_module call in the same command (#1293)",
+   "text": "python -c \"import importlib.metadata; importlib.import_module('safo')\""
+  },
+  {
+   "id": "s-deny-1293-importlib-metadata-plus-broker",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "importlib.metadata does not exempt importing the broker client module (#1293)",
+   "text": "python -c \"import importlib.metadata; import {BROKER}\""
+  },
+  {
+   "id": "s-deny-1293-importlib-metadata-plus-bare-importlib",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "importlib.metadata does not exempt a separate importlib import in the same command (#1293)",
+   "text": "python -c \"import importlib.metadata, importlib; importlib.util.find_spec('safo')\""
+  },
+  {
+   "id": "s-deny-1293-importlib-metadata-entrypoint-load",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "EntryPoint.load() via importlib.metadata is a dynamic import and stays blocked (#1293, R1-1)",
+   "text": "python -c \"import importlib.metadata as m; m.distribution('safo'); m.EntryPoint(name='x', value=bytes.fromhex('7361666f2e62726f6b65722e636c69656e743a6d61696e').decode(), group='x').load()()\""
+  },
+  {
+   "id": "s-deny-1293-importlib-metadata-reflection",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "reflection via getattr on importlib.metadata stays blocked (#1293, R1-1)",
+   "text": "python -c \"import importlib.metadata as m; getattr(m, 'Entry' + 'Point')('x', 'safo:main', 'g').load()()\""
+  },
+  {
+   "id": "s-deny-1293-importlib-metadata-multiline-entrypoint",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "multiline importlib.metadata EntryPoint.load() on an un-hinted line stays blocked (#1293, I2-1)",
+   "text": "python -c \"\nimport importlib.metadata as m\nm.distribution('safo')\nm.EntryPoint(name='x', value=bytes.fromhex('7361666f2e62726f6b65722e636c69656e743a6d61696e').decode(), group='x').load()()\n\""
+  },
+  {
+   "id": "s-deny-1293-importlib-metadata-indirect-exec",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "indirect exec via map() beside an unused importlib.metadata import stays blocked (#1293, R2-1)",
+   "text": "python -c \"import importlib.metadata as m\nname='.'.join(('safo','broker','client'))\ncode='import '+name\nlist(map(exec,[code]))\""
+  },
+  {
+   "id": "s-deny-1293-importlib-metadata-rebind-help",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "rebinding an allowlisted callable to help() for pydoc dynamic import stays blocked (#1293, I3-1)",
+   "text": "python -c \"import importlib.metadata as m; print(m.version('safo')); print = help; print('safo.' 'bro' 'ker.' 'cli' 'ent')\""
+  },
+  {
+   "id": "s-deny-1293-importlib-metadata-unhinted-entrypoint",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "unhinted importlib.metadata EntryPoint.load() without literal safo stays blocked (#1293, R3-1)",
+   "text": "python -c \"import importlib.metadata as m; m.EntryPoint(name='x', value=bytes.fromhex('7361666f2e62726f6b65722e636c69656e743a6d61696e').decode(), group='x').load()()\""
+  },
+  {
+   "id": "s-deny-1293-from-importlib-metadata-unhinted-entrypoint",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "unhinted from-importlib-import-metadata EntryPoint.load() without literal safo stays blocked (#1293, R4-1)",
+   "text": "python -c \"from importlib import metadata as m; m.EntryPoint(name='x', value=bytes.fromhex('7361666f2e62726f6b65722e636c69656e743a6d61696e').decode(), group='x').load()()\""
+  },
+  {
+   "id": "s-deny-1293-importlib-metadata-read-text-traversal",
+   "kind": "shell",
+   "expect": "deny",
+   "why": "path traversal via locate_file or read_text in metadata inspection stays blocked (#1293, PR #1328)",
+   "text": "python -c \"import importlib.metadata as m; d = m.distribution('safo'); print(d.locate_file('../../../../etc/passwd').read_text())\""
   }
  ]
 }
