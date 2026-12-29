@@ -11,7 +11,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
-from safo.agentsfile import CLOUD_DATA_CLASSES, DATA_CLASSES, Agent, AgentsFile, Endpoint, Shape, Threshold
+from safo import dlp_policy
+from safo.agentsfile import DATA_CLASSES, Agent, AgentsFile, Endpoint, Shape, Threshold
 from safo.cyber_tier import (
     check_agent_for_shape,
     check_shape_request,
@@ -66,6 +67,14 @@ class Recommendation:
 def _is_public_only_agent(agent: Agent) -> bool:
     """Return True when an agent is restricted to public material only (free-tier Gemini)."""
     return agent.id == "gemini" or (agent.kind == "gemini" and agent.limit("free_tier") is not None)
+
+
+def _agent_provider(agent: Agent) -> str | None:
+    return dlp_policy.provider_for_agent(agent.id, agent.kind, free_tier=_is_public_only_agent(agent))
+
+
+def _agent_allowed_for_class(doc: AgentsFile, agent: Agent, data_class: str) -> bool:
+    return doc.dlp.provider_allowed(data_class, _agent_provider(agent))
 
 
 def tripped(doc: AgentsFile, agent_id: str, headroom: Mapping[str, float | None]) -> Threshold | None:
@@ -172,12 +181,15 @@ def recommend(
     if data_class is not None and (type(data_class) is not str or data_class not in DATA_CLASSES):
         raise ConfigError(f"unknown data class {data_class!r} (expected: {', '.join(DATA_CLASSES)})")
     local_shape = bool(shape.local_role) or any(doc.agent(a).kind in {"ollama", "rag"} for a in shape.prefer)
-    effective_class = data_class if data_class is not None else ("private" if local_shape else "public")
-    local_only = effective_class not in CLOUD_DATA_CLASSES
+    fallback_class = doc.dlp.default_data_class if local_shape else "public"
+    effective_class = data_class if data_class is not None else fallback_class
+    local_only = doc.dlp.allowed_providers(effective_class) == ("local",)
     probes = probes or {}
     order = list(shape.chain)
     seen: set[str] = set()
     skipped: list[str] = []
+    blocked_provider = False
+    blocked_other = False
     chosen: Agent | None = None
     endpoint: Endpoint | None = None
     chosen_model = ""
@@ -189,17 +201,25 @@ def recommend(
         if agent.id in seen:
             continue
         seen.add(agent.id)
-        if local_only and agent.kind not in {"ollama", "rag", "human"}:
-            skipped.append(
-                f"{agent.id}: {effective_class} material stays local "
-                "(pass --data-class public or internal only for non-sensitive data)"
-            )
-            continue
-        if _is_public_only_agent(agent) and effective_class != "public":
-            skipped.append(f"{agent.id}: {effective_class} material cannot use Gemini free tier (public material only)")
+        if not _agent_allowed_for_class(doc, agent, effective_class):
+            blocked_provider = True
+            if _is_public_only_agent(agent) and effective_class != "public":
+                skipped.append(
+                    f"{agent.id}: {effective_class} material cannot use Gemini free tier (public material only)"
+                )
+            elif local_only:
+                skipped.append(
+                    f"{agent.id}: {effective_class} material stays local "
+                    "(pass --data-class public or internal only for non-sensitive data)"
+                )
+            else:
+                skipped.append(
+                    f"{agent.id}: provider {_agent_provider(agent) or 'unknown'} is not allowed for {effective_class}"
+                )
             continue
         trip = tripped(doc, agent.id, headroom)
         if trip:
+            blocked_other = True
             used = headroom[trip.meter]
             skipped.append(f"{agent.id}: {METER_NAMES[trip.meter]} is at {used:g}%, above {trip.above:g}%")
             if trip.then not in order[index:]:
@@ -208,18 +228,25 @@ def recommend(
         if agent.kind == "ollama":
             endpoint, chosen_model, why_not = resolve_endpoint(agent, shape, probes, model=model, num_ctx=num_ctx)
             if endpoint is None:
+                blocked_other = True
                 skipped += [f"{agent.id} ({x})" for x in why_not] or [f"{agent.id}: no endpoint fits"]
                 continue
         chosen = agent
         break
     chain = tuple(dict.fromkeys(order))
     if chosen is None:
-        why_none = (
-            "private or sensitive material stays local and no local endpoint is available: "
-            "wait for Ollama or pass --data-class public for non-sensitive work"
-            if local_only
-            else "every agent in the chain is short of headroom: wait for a reset or ask the maintainer"
-        )
+        if local_only:
+            why_none = (
+                "private or sensitive material stays local and no local endpoint is available: "
+                "wait for Ollama or pass --data-class public for non-sensitive work"
+            )
+        elif blocked_provider and not blocked_other:
+            why_none = (
+                f"no agent in the chain is allowed by dlp.provider_allowlist for {effective_class}: "
+                "adjust dlp.provider_allowlist or use an allowed provider"
+            )
+        else:
+            why_none = "every agent in the chain is short of headroom: wait for a reset or ask the maintainer"
         return Recommendation(
             shape.name,
             None,
@@ -263,17 +290,24 @@ def _review_gate(
 ) -> ReviewGate:
     if candidate == author.id:
         return ReviewGate(candidate, False, "same as the author")
-    if local_only and doc.agent(candidate).kind not in {"ollama", "rag", "human"}:
+    agent = doc.agent(candidate)
+    if not _agent_allowed_for_class(doc, agent, data_class):
+        if _is_public_only_agent(agent) and data_class != "public":
+            return ReviewGate(
+                candidate,
+                False,
+                f"{data_class} material cannot use Gemini free tier (public material only)",
+            )
+        if local_only:
+            return ReviewGate(
+                candidate,
+                False,
+                f"{data_class} material stays local (pass --data-class public or internal for cloud review)",
+            )
         return ReviewGate(
             candidate,
             False,
-            f"{data_class} material stays local (pass --data-class public or internal for cloud review)",
-        )
-    if _is_public_only_agent(doc.agent(candidate)) and data_class != "public":
-        return ReviewGate(
-            candidate,
-            False,
-            f"{data_class} material cannot use Gemini free tier (public material only)",
+            f"provider {_agent_provider(agent) or 'unknown'} is not allowed for {data_class}",
         )
     if tripped(doc, candidate, headroom):
         return ReviewGate(candidate, False, "short of headroom: wait for a reset")
@@ -292,14 +326,18 @@ def _reviewer(
     """A different agent from the author, eligible for the data class, and not short of headroom."""
     blocked_cloud = False
     blocked_public_only = False
+    blocked_provider = False
     for candidate in shape.reviewer:
         if candidate == author.id:
             continue
-        if local_only and doc.agent(candidate).kind not in {"ollama", "rag", "human"}:
-            blocked_cloud = True
-            continue
-        if _is_public_only_agent(doc.agent(candidate)) and data_class != "public":
-            blocked_public_only = True
+        agent = doc.agent(candidate)
+        if not _agent_allowed_for_class(doc, agent, data_class):
+            if _is_public_only_agent(agent) and data_class != "public":
+                blocked_public_only = True
+            elif local_only:
+                blocked_cloud = True
+            else:
+                blocked_provider = True
             continue
         if tripped(doc, candidate, headroom):
             continue
@@ -315,6 +353,11 @@ def _reviewer(
         return (
             None,
             f"{data_class} material cannot use Gemini free tier (public material only)",
+        )
+    if blocked_provider:
+        return (
+            None,
+            f"no configured reviewer is allowed by dlp.provider_allowlist for {data_class}",
         )
     if all(candidate == author.id for candidate in shape.reviewer):
         return None, "every configured reviewer is the author"
