@@ -805,7 +805,7 @@ def _inspect_path_dir(
 
     Returns `(resolved_dir, exists)` when `path` is absolute, free of `..`/empty segments, outside
     `blocked_base` and any dev/agent zone, and every existing ancestor (plus the directory itself
-    if present) is owned by `allowed_uids`, not group/world-writable, and free of untrusted
+    if present) is owned by `allowed_uids`, not writable by others, and free of untrusted
     symlinks. Missing PATH directories (such as `~/.local/bin` on a fresh runner) return
     `(resolved_path, False)` only after every existing ancestor passes the same checks and the
     target lies outside blocked zones. Any failure returns None (fail closed).
@@ -841,7 +841,7 @@ def _inspect_path_dir(
         if st.st_uid not in allowed_uids:
             return None
         if stat.S_ISLNK(st.st_mode):
-            if _hops <= 0:
+            if st.st_uid != 0 or _hops <= 0:
                 return None
             try:
                 target = os.readlink(nxt)
@@ -860,9 +860,7 @@ def _inspect_path_dir(
                 blocked_base=blocked_base,
                 _hops=_hops - 1,
             )
-        if st.st_mode & 0o022:
-            return None
-        if not stat.S_ISDIR(st.st_mode):
+        if not trust.trusted_directory(st, allow_sticky_root=False):
             return None
         cur = nxt
     return cur, True
@@ -996,7 +994,7 @@ def _verify_trusted_python_node(
 ) -> tuple[str, bool] | None:
     """Iteratively walk every component from `/` down to `path` via `lstat`, matching kernel symlink resolution
     without `normpath`. Rejects `/tmp`/`/var/tmp`, shared/agent zones, `cwd_real`, untrusted owners, and any
-    group/world-writable directory or binary (`0o022`, including sticky `01777` directories)."""
+    directory writable outside the private group (including sticky directories) or group/world-writable binary."""
     if not path or "\0" in path or not path.startswith("/") or path.startswith("//"):
         return None
     trimmed = path[:-1] if len(path) > 1 and path.endswith("/") else path
@@ -1040,7 +1038,7 @@ def _verify_trusted_python_node(
         if st.st_uid not in allowed_uids:
             return None
         if stat.S_ISLNK(st.st_mode):
-            if hops <= 0:
+            if st.st_uid != 0 or hops <= 0:
                 return None
             hops -= 1
             try:
@@ -1058,7 +1056,7 @@ def _verify_trusted_python_node(
             if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o022) or not (st.st_mode & 0o111):
                 return None
             return nxt, True
-        if not stat.S_ISDIR(st.st_mode) or (st.st_mode & 0o022):
+        if not trust.trusted_directory(st, allow_sticky_root=False):
             return None
         cur = nxt
     return (cur, True) if expect_dir else None
@@ -1066,7 +1064,7 @@ def _verify_trusted_python_node(
 
 def _safe_python_path_env(zones: Zones, cwd: str | None, cmd: str) -> bool:
     """True only when `cmd` is a bare Python command name, every ambient `PATH` directory and ancestor up to the
-    resolved binary is owned by root or current user with no group/world write (`0o022`), outside `/tmp`/`/var/tmp`/
+    resolved binary is owned by root or current user without write access by others, outside `/tmp`/`/var/tmp`/
     zones/`cwd`, and `cmd` actually resolves to a trusted regular executable in `PATH`."""
     if not cmd or _BARE_PYTHON_CMD.fullmatch(cmd) is None:
         return False
@@ -1530,7 +1528,7 @@ def _trusted_path_executable(
 
     A preceding PATH directory where `command` does not exist (or a missing PATH directory) may be
     skipped only when it lies outside any agent/dev work zone and every existing ancestor (and the
-    directory itself, if present) is owned by root or the effective UID, not group/world-writable,
+    directory itself, if present) is owned by root or the effective UID, not writable by others,
     and free of untrusted symlinks. Once `command` is found in a PATH directory, that binary and
     every ancestor leading to it must be strictly root-owned, non-group/world-writable, and
     executable. When `allow_missing` is True, a command absent from every PATH directory is
