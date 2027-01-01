@@ -19,7 +19,7 @@ from typing import Any, Literal
 
 import pytest
 
-from safo import agyhook, bounded, poolguard
+from safo import agyhook, bounded, highwater, poolguard
 
 ROOT = Path(__file__).parent.parent
 NOW = 1_800_000_000.0
@@ -49,6 +49,8 @@ def snapshot(
     for key, pct in (("gemini_weekly", gemini), ("3p_weekly", sonnet), ("gemini_5h", gemini5), ("3p_5h", sonnet5)):
         if pct is not None:
             agy[key] = {**window(pct, age), "as_of": now - age}
+            if key == "3p_weekly":
+                agy[key]["resets_in_s"] = 3.5 * DAY
     quota: dict[str, Any] = {"antigravity": agy}
     cl: dict[str, Any] = {}
     if claude is not None:
@@ -208,7 +210,7 @@ def test_pace_limit_is_inclusive_and_overrides_raw_spread() -> None:
 def test_under_pace_cannot_override_lockdown_or_hot_five_hour(weekly: int, five: int) -> None:
     usage = {
         "agy-gemini": {"weekly": float(weekly), "five_hour": float(five), "resets_in_s": 3600.0},
-        "agy-sonnet-3p": {"weekly": 20.0, "five_hour": 5.0},
+        "agy-sonnet-3p": {"weekly": 20.0, "five_hour": 5.0, "resets_in_s": 3.5 * DAY},
     }
     assert poolguard.recommend(poolguard.Config(), usage) == "agy-sonnet-3p"
     assert poolguard.judge_pool(poolguard.Config(), usage, "agy-gemini").kind == "deny"
@@ -251,7 +253,7 @@ def test_strict_first_hour_spills_at_real_pace(env: Env) -> None:
 def _damp_usage(weekly: float, elapsed_s: float, *, five: float = 5.0, sonnet: float = 5.0) -> poolguard.Usage:
     return {
         "agy-gemini": {"weekly": weekly, "five_hour": five, "resets_in_s": float(7 * DAY) - elapsed_s},
-        "agy-sonnet-3p": {"weekly": sonnet, "five_hour": 0.0},
+        "agy-sonnet-3p": {"weekly": sonnet, "five_hour": 0.0, "resets_in_s": 3.5 * DAY},
     }
 
 
@@ -373,7 +375,7 @@ def test_antigravity_returns_to_gemini_while_codex_runs_in_parallel() -> None:
     cfg = poolguard.Config()
     usage = {
         "agy-gemini": {"weekly": 40.0, "resets_in_s": 3.5 * DAY, "five_hour": 5.0},
-        "agy-sonnet-3p": {"weekly": 12.0, "five_hour": 5.0},
+        "agy-sonnet-3p": {"weekly": 12.0, "five_hour": 5.0, "resets_in_s": 3.5 * DAY},
         "codex-general": {"weekly": 10.0, "five_hour": 5.0},
     }
     verdict = poolguard.judge_pool(cfg, usage, "agy-sonnet-3p")
@@ -389,7 +391,7 @@ def test_ranked_spillover_overrides_spread_at_pace_limit(weekly: float, remainin
     cfg = poolguard.Config(primary_pace_min_elapsed_seconds=0)
     usage = {
         "agy-gemini": {"weekly": weekly, "resets_in_s": remaining, "five_hour": 5.0},
-        "agy-sonnet-3p": {"weekly": 30.0, "five_hour": 5.0},
+        "agy-sonnet-3p": {"weekly": 30.0, "five_hour": 5.0, "resets_in_s": 3.5 * DAY},
         "codex-general": {"weekly": 10.0, "five_hour": 5.0},
     }
     assert poolguard.weekly_pace(usage["agy-gemini"]) == 1.0
@@ -424,7 +426,7 @@ def test_strict_primary_requires_five_hour(target: str) -> None:
 def test_strict_secondary_requires_both_windows(target: str, field: str) -> None:
     usage = {
         poolguard.POOL_GEMINI: {"weekly": 80.0, "five_hour": 5.0, "resets_in_s": 4 * DAY},
-        target: {field: 30.0},
+        target: {field: 30.0, **({"resets_in_s": 3.5 * DAY} if field == "weekly" else {})},
     }
     cfg = poolguard.Config(fail_closed_on_missing=True)
     verdict = poolguard.judge_pool(cfg, usage, target)
@@ -560,7 +562,7 @@ def test_unavailable_gemini_blocks_direct_and_research(reason: Literal["disabled
     else:
         workers["agy-gemini"] = poolguard.Readiness("unavailable", reason)
         cfg = poolguard.Config(readiness=workers)
-    usage = {"agy-gemini": {"weekly": 1.0}, "agy-sonnet-3p": {"weekly": 2.0}}
+    usage = {"agy-gemini": {"weekly": 1.0}, "agy-sonnet-3p": {"weekly": 2.0, "resets_in_s": 3.5 * DAY}}
     for event in (agent("inherit"), agent("inherit", "research"), bash("safo-agy-run --class research")):
         verdict = poolguard.judge_event(cfg, lambda: (cfg, usage), event, host_client="antigravity-cli")
         assert verdict.kind == "deny" and reason in verdict.message
@@ -797,12 +799,13 @@ def test_weekly_candidate_skips_hot_five_hour_pool(env: Env, five: int) -> None:
 
 def test_weekly_high_and_five_hour_hot_rules(env: Env) -> None:
     env.write_config(primary_pool=None, spread_pct=50.0)
-    env.write_snapshot(snapshot(gemini=72.0, sonnet=58.0, codex=80.0))
+    env.write_snapshot(snapshot(gemini=72.0, sonnet=80.0, codex=58.0))
     code, _, err = env.run(bash("safo-agy-run --class implementer-gemini"))
     assert code == 2 and "weekly 72%" in err
-    env.write_snapshot(snapshot(gemini=72.0, sonnet=62.0, codex=80.0))
+    env.write_snapshot(snapshot(gemini=72.0, sonnet=80.0, codex=62.0))
     assert env.run(bash("safo-agy-run --class implementer-gemini"))[0] == 0
     # 5h rule: hot target, a confirmed cool 5h pool with weekly < 90.
+    highwater.default_path(home=str(env.home)).unlink(missing_ok=True)
     env.write_snapshot(snapshot(gemini=30.0, gemini5=85.0, sonnet=30.0, sonnet5=20.0, codex=30.0, codex5=90.0))
     code, _, err = env.run(bash("safo-agy-run --class implementer-gemini"))
     assert code == 2 and "5h 85%" in err
@@ -828,7 +831,7 @@ def test_antigravity_windows_list_shape_and_remaining_fraction(env: Env) -> None
     rows = [
         {"id": "gemini-weekly", "remaining_fraction": 0.83, "as_of": NOW - 5},
         {"id": "gemini-5h", "used_percent": 5, "as_of": NOW - 5},
-        {"id": "3p-weekly", "used_pct": 2.0, "as_of": NOW - 5},
+        {"id": "3p-weekly", "used_pct": 2.0, "resets_in_s": 3.5 * DAY, "as_of": NOW - 5},
         {"id": "3p_5h", "used_pct": 1.0, "as_of": NOW - 5},
     ]
     doc = snapshot()
@@ -950,7 +953,7 @@ def test_cache_fallbacks_fill_missing_pools(env: Env) -> None:
                     {
                         "buckets": [
                             {"id": "gemini-weekly", "remaining_fraction": 0.83},
-                            {"id": "3p-weekly", "remaining_fraction": 0.98},
+                            {"id": "3p-weekly", "remaining_fraction": 0.98, "resets_at": NOW + 3.5 * DAY},
                         ]
                     }
                 ]
@@ -1420,12 +1423,12 @@ def test_subagent_with_a_claude_model_is_judged_against_claude(env: Env, kind: s
 
 def test_hot_five_hour_target_without_weekly_reading_is_denied(env: Env) -> None:
     env.write_config(primary_pool=None)
-    env.write_snapshot(snapshot(gemini=None, gemini5=85.0, sonnet=40.0, sonnet5=20.0, codex=40.0, codex5=70.0))
+    env.write_snapshot(snapshot(gemini=None, gemini5=85.0, sonnet=30.0, sonnet5=20.0, codex=40.0, codex5=70.0))
     code, _, err = env.run(bash("safo-agy-run --class implementer-gemini"))
     assert code == 2 and "5h 85%" in err and "weekly n/a" in err and "agy-sonnet-3p" in err
-    env.write_snapshot(snapshot(gemini=None, gemini5=85.0, sonnet=40.0, sonnet5=60.0, codex=40.0, codex5=70.0))
+    env.write_snapshot(snapshot(gemini=None, gemini5=85.0, sonnet=30.0, sonnet5=60.0, codex=40.0, codex5=70.0))
     assert env.run(bash("safo-agy-run --class implementer-gemini"))[0] == 0  # no cool candidate: missing weekly allowed
-    env.write_snapshot(snapshot(gemini=None, gemini5=30.0, sonnet=40.0, sonnet5=20.0))
+    env.write_snapshot(snapshot(gemini=None, gemini5=30.0, sonnet=30.0, sonnet5=20.0))
     assert env.run(bash("safo-agy-run --class implementer-gemini"))[0] == 0
 
 
@@ -1502,9 +1505,9 @@ def test_symlinked_ancestor_directory_fails_closed(env: Env) -> None:
 
 
 def test_hot_five_hour_denies_even_when_the_only_alternative_has_no_weekly(env: Env) -> None:
-    env.write_snapshot(snapshot(gemini=72.0, gemini5=85.0, sonnet=None, sonnet5=20.0, codex=None, codex5=None))
+    env.write_snapshot(snapshot(gemini=72.0, gemini5=85.0, sonnet=None, sonnet5=None, codex=None, codex5=20.0))
     code, _, err = env.run(bash("safo-agy-run --class implementer-gemini"))
-    assert code == 2 and "5h 85%" in err and "agy-sonnet-3p" in err
+    assert code == 2 and "5h 85%" in err and "codex-general" in err
 
 
 def test_locked_pool_does_not_hide_a_cool_five_hour_alternative_without_weekly(env: Env) -> None:
@@ -2391,7 +2394,11 @@ def test_strict_recommendation_needs_another_weekly_reading() -> None:
 
 def test_weekly_tie_preference_cannot_override_admission() -> None:
     cfg = poolguard.Config(spread_pct=0.5)
-    usage = {"codex-general": {"weekly": 60.0}, "agy-gemini": {"weekly": 5.8}, "agy-sonnet-3p": {"weekly": 5.0}}
+    usage = {
+        "codex-general": {"weekly": 60.0},
+        "agy-gemini": {"weekly": 5.8},
+        "agy-sonnet-3p": {"weekly": 5.0, "resets_in_s": 3.5 * DAY},
+    }
     verdict = poolguard.judge_pool(cfg, usage, "codex-general")
     assert verdict.kind == "deny" and "implementer-sonnet" in verdict.message
     assert poolguard.recommend(cfg, usage) == "agy-sonnet-3p"
@@ -2418,7 +2425,10 @@ def test_disabled_target_denied_even_without_target_telemetry(configured: bool) 
     if not configured:
         workers["codex-general"] = poolguard.DISABLED
     cfg = poolguard.Config(disabled_pools=("codex-general",) if configured else (), readiness=workers)
-    usage = {"agy-gemini": {"weekly": 1.0, "five_hour": 85.0}, "agy-sonnet-3p": {"weekly": 20.0}}
+    usage = {
+        "agy-gemini": {"weekly": 1.0, "five_hour": 85.0},
+        "agy-sonnet-3p": {"weekly": 20.0, "resets_in_s": 3.5 * DAY},
+    }
     verdict = poolguard.judge_pool(cfg, usage, "codex-general")
     assert verdict.kind == "deny" and "codex-general is disabled" in verdict.message
     assert "safo-agy-run --class implementer-sonnet" in verdict.message
@@ -2525,6 +2535,7 @@ def test_1372_lockdown_network_class_recommends_non_sandboxed_routes(env: Env) -
     assert "/swarm" not in err
 
     # Normal specified work still recommends safo-agy-run --class implementer-sonnet.
+    highwater.default_path(home=str(env.home)).unlink(missing_ok=True)
     env.write_snapshot(snapshot(gemini=96, gemini5=11, sonnet=10, codex=20))
     spec_event = {
         "hook_event_name": "PreToolUse",

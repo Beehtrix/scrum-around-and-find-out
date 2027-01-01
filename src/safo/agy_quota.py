@@ -1015,6 +1015,19 @@ def sync_cache(
             with contextlib.suppress(AgyQuotaError):
                 prev_doc = _parse_strict_json(existing_raw, limit=CACHE_MAX_BYTES)
                 existing_history = _parse_history_map(prev_doc.get("history"))
+                prev_norm = parse_agy_usage_json(prev_doc, clock)
+                merged_buckets = dict(normalized.buckets)
+                for bid, prev_b in prev_norm.buckets.items():
+                    if (
+                        prev_b.window == "5h"
+                        and prev_b.used_pct >= 100.0
+                        and (prev_b.resets_at is None or clock < prev_b.resets_at)
+                    ):
+                        cur_b = merged_buckets.get(bid)
+                        if cur_b is None or cur_b.stale:
+                            merged_buckets[bid] = prev_b
+                if merged_buckets != dict(normalized.buckets):
+                    normalized = replace(normalized, buckets=merged_buckets)
 
         history = _update_history(existing_history, normalized)
         doc = _build_cache_doc(normalized, history, clock)
@@ -1068,8 +1081,23 @@ def maybe_sync_default_cache(*, now: float, env: Mapping[str, str] | None = None
     try:
         sync_cache(target, source_path=snap_path, now=now, env=env)
         return True
-    except AgyQuotaError:
+    except (AgyQuotaError, OSError):
         return False
+
+
+def read_fafo_snapshot_cache_bytes(*, now: float, env: Mapping[str, str] | None = None) -> tuple[bytes, float] | None:
+    """Read a fresh trusted local FAFO snapshot into normalized cache JSON bytes without mutating disk."""
+    if not math.isfinite(now):
+        return None
+    try:
+        raw, mtime = _discover_source(env)
+        normalized = parse_local_snapshot_bytes(raw, now, file_mtime=mtime)
+    except AgyQuotaError:
+        return None
+    if not any(not b.stale for b in normalized.buckets.values()):
+        return None
+    doc = _build_cache_doc(normalized, {}, now)
+    return (_safe_json_dumps(doc) + "\n").encode("utf-8"), mtime
 
 
 def read_cache_history(cache_path: Path) -> dict[str, tuple[HistorySample, ...]]:

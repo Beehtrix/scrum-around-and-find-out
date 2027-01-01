@@ -183,6 +183,7 @@ class Config:
     disabled_pools: tuple[str, ...] = ()
     readiness: Mapping[str, Readiness] | None = None
     tripped_pools: Mapping[str, int] | None = None
+    third_party: Any = None
 
     def worker(self, pool: str) -> Readiness:
         if pool in self.disabled_pools:
@@ -696,16 +697,31 @@ def _record(
     mtime: float | None,
 ) -> None:
     sample = _fresh_sample(raw, node, now, limit, mtime)
-    if sample is None or field in usage.get(pool, {}):
+    if sample is None:
+        if pool == POOL_SONNET and field == "five_hour" and field not in usage.get(pool, {}):
+            from safo import pool3p
+
+            if pool3p.stale_full_five_hour(raw, node, now, limit, mtime):
+                usage.setdefault(pool, {})[field] = (100.0, None, None, None)
+        return
+    if field in usage.get(pool, {}):
         return
     pct, stamp = sample
     remaining = None
+    reset_at = _reset_at(raw)
     if field == "weekly":
         if not isinstance(raw, Mapping):
             keys = ("resets_in_s", "reset_time", "resets_at")
             raw = {key: node[f"wk_{key}"] for key in keys if f"wk_{key}" in node} or node
-        remaining = _reset_seconds(raw, now)
-    usage.setdefault(pool, {})[field] = (pct, _reset_at(raw), stamp, remaining)
+        if pool == POOL_SONNET:
+            from safo import pool3p
+
+            remaining = pool3p.sonnet_reset_seconds(raw, now, captured_at=stamp)
+            if remaining is not None and 0 < remaining <= WEEK_SECONDS:
+                reset_at = now + remaining
+        else:
+            remaining = _reset_seconds(raw, now)
+    usage.setdefault(pool, {})[field] = (pct, reset_at, stamp, remaining)
 
 
 def _read_antigravity(
@@ -953,6 +969,8 @@ def _preferred(cfg: Config, usage: Usage) -> str | None:
     window = usage.get(primary, {})
     if _missing_worker_data(cfg, primary, window):
         return None
+    if primary == POOL_SONNET and _third_party_denial(cfg, window):
+        return None
     pace = _pace(cfg, window)
     if (
         pace is None
@@ -965,6 +983,12 @@ def _preferred(cfg: Config, usage: Usage) -> str | None:
     return primary
 
 
+def _third_party_denial(cfg: Config, window: Mapping[str, float] | None) -> str:
+    from safo import pool3p
+
+    return pool3p.sonnet_denial(window, cfg.third_party)
+
+
 def _candidates(cfg: Config, usage: Usage, target: str) -> list[tuple[int, str, dict[str, float]]]:
     found = []
     for rank, pool in enumerate(cfg.redirectable_workers):
@@ -972,6 +996,8 @@ def _candidates(cfg: Config, usage: Usage, target: str) -> list[tuple[int, str, 
         if pool == target or not window or "weekly" not in window or _locked(window):
             continue
         if _missing_worker_data(cfg, pool, window) or _hot(cfg, window) or _over_pace(cfg, pool, window):
+            continue
+        if pool == POOL_SONNET and _third_party_denial(cfg, window):
             continue
         found.append((rank, pool, window))
     return found
@@ -1018,6 +1044,8 @@ def _cool_five_hour(cfg: Config, usage: Usage, target: str) -> str | None:
         if pool == target or not window or _locked(window) or _hot(cfg, window):
             continue
         if _missing_worker_data(cfg, pool, window) or _over_pace(cfg, pool, window):
+            continue
+        if pool == POOL_SONNET and _third_party_denial(cfg, window):
             continue
         five = window.get("five_hour")
         weekly = window.get("weekly")
@@ -1115,6 +1143,8 @@ def _pool_has_headroom(cfg: Config, usage: Usage, pool: str) -> bool:
         return False
     window = usage.get(pool)
     if not window or "weekly" not in window or _locked(window) or _hot(cfg, window):
+        return False
+    if pool == POOL_SONNET and _third_party_denial(cfg, window):
         return False
     return not _missing_worker_data(cfg, pool, window)
 
@@ -1240,6 +1270,17 @@ def _judge_pool(
             f"safo-pool-guard: {primary} weekly pace is below primary_pace_limit ({cfg.primary_pace_limit:g}x). "
             f"Return Antigravity work to the primary. Use `{REPLACEMENT[primary]}` instead.",
         )
+    if here and target == POOL_SONNET and "weekly" in here:
+        denial = _third_party_denial(cfg, here)
+        if denial:
+            replacement = recommend(cfg, usage) or _cool_five_hour(cfg, usage, target)
+            if replacement is not None and replacement in usage:
+                return _deny(target, here, replacement, usage, denial)
+            return Verdict(
+                "deny",
+                f"safo-pool-guard: {target} is ineligible (weekly {_show(here, 'weekly')}, "
+                f"5h {_show(here, 'five_hour')}); {denial}.",
+            )
     if here and target == cfg.primary_pool and target in cfg.ready_workers:
         reasons = []
         pace = _pace(cfg, here)
@@ -2232,10 +2273,13 @@ def enforce_runner(
     if security or cfg.mode == "off":
         return ALLOW
     clock = time.time() if now is None else now
+    from safo import pool3p
+
     cfg = replace(
         cfg,
         readiness=pool_readiness(resolved_home, clock, cfg=cfg),
         tripped_pools=agy_tripped_pools(resolved_home, clock),
+        third_party=pool3p.load_context(resolved_home),
     )
     usage = read_pool_usage(cfg, clock, resolved_home)
     verdict = judge_exempt(cfg, usage, "research") if research else judge_pool(cfg, usage, target)
@@ -2421,10 +2465,13 @@ def _main(
         return 2
     clock = time.time() if now is None else now
     if flags & {"--status", "--json"}:
+        from safo import pool3p
+
         cfg = replace(
             cfg,
             readiness=pool_readiness(home_dir, clock, cfg=cfg),
             tripped_pools=agy_tripped_pools(home_dir, clock),
+            third_party=pool3p.load_context(home_dir),
         )
         render = status_json if "--json" in flags else status_text
         out.write(render(cfg, read_pool_usage(cfg, clock, home_dir)) + "\n")
@@ -2445,9 +2492,14 @@ def _main(
     @cache
     def inputs() -> tuple[Config, Usage]:
         # Ordinary tools and security launches need neither runner configs nor telemetry.
+        from safo import pool3p
+
         workers = pool_readiness(home_dir, clock, cfg=cfg)
         tripped = agy_tripped_pools(home_dir, clock)
-        return replace(cfg, readiness=workers, tripped_pools=tripped), read_pool_usage(cfg, clock, home_dir)
+        return (
+            replace(cfg, readiness=workers, tripped_pools=tripped, third_party=pool3p.load_context(home_dir)),
+            read_pool_usage(cfg, clock, home_dir),
+        )
 
     try:
         verdict = judge_event(cfg, inputs, event, host_client=host_client)

@@ -1172,10 +1172,24 @@ def parse_antigravity_usage(
             result[pool_name] = _unknown_reading(pool_name, "antigravity", pool_errors[pool_name])
             continue
         wins = buckets_by_pool[pool_name]
+        five_hour = wins.get("5h")
+        if (
+            wins.get("weekly") is None
+            and five_hour is not None
+            and five_hour.used_percent >= pace.CAP_PCT
+            and (five_hour.resets_at is None or now < five_hour.resets_at)
+            and now - five_hour.captured_at >= -pace.FUTURE_SKEW_SECONDS
+        ):
+            result[pool_name] = replace(
+                _unknown_reading(pool_name, "antigravity", "lockdown-no-weekly"),
+                mode="lockdown",
+                five_hour=five_hour,
+            )
+            continue
         result[pool_name] = evaluate_pool_reading(
             pool_name,
             "antigravity",
-            five_hour=wins.get("5h"),
+            five_hour=five_hour,
             weekly=wins.get("weekly"),
             now=now,
             state_dir=state_dir,
@@ -1217,8 +1231,34 @@ def read_antigravity_usage(
     try:
         raw, mtime = _read_strict_0600_file(target, limit=AGY_MAX_BYTES)
     except _FileReadError as err:
+        if cache is None and sync and err.reason == "no-cache":
+            from safo import agy_quota
+
+            snap = agy_quota.read_fafo_snapshot_cache_bytes(now=clock, env=env)
+            if snap is not None:
+                return parse_antigravity_usage(
+                    snap[0], clock, file_mtime=snap[1], state_dir=resolved_state_dir, persist=False
+                )
         return _agy_unknown_pair(err.reason)
-    return parse_antigravity_usage(raw, clock, file_mtime=mtime, state_dir=resolved_state_dir, persist=should_persist)
+    parsed = parse_antigravity_usage(raw, clock, file_mtime=mtime, state_dir=resolved_state_dir, persist=should_persist)
+    fallback_reasons = ("stale", "stale-lower-bound", "no-weekly-row")
+    if cache is None and sync and any(not r.available and r.reason in fallback_reasons for r in parsed.values()):
+        from safo import agy_quota
+
+        snap = agy_quota.read_fafo_snapshot_cache_bytes(now=clock, env=env)
+        if snap is not None:
+            fresh = parse_antigravity_usage(
+                snap[0], clock, file_mtime=snap[1], state_dir=resolved_state_dir, persist=False
+            )
+            return {
+                pool: (
+                    fresh[pool]
+                    if (not r.available and r.reason in fallback_reasons and r.mode != "lockdown" and pool in fresh)
+                    else r
+                )
+                for pool, r in parsed.items()
+            }
+    return parsed
 
 
 # -- Multi-pool collection and balancer -------------------------------------------------------------------------------

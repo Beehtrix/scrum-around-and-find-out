@@ -649,7 +649,7 @@ def test_poolguard_proactive_burn_rate_and_early_damping(tmp_path: Path) -> None
     # Mid-cycle (3d elapsed, 35% weekly -> static pace 0.82x < 1.0x, burn_ratio=2.2x >= 1.15x) -> spills to 3P Sonnet!
     mid_usage: poolguard.Usage = {
         "agy-gemini": {"weekly": 35.0, "five_hour": 25.0, "resets_in_s": 4 * DAY, "burn_ratio": 2.2},
-        "agy-sonnet-3p": {"weekly": 0.0, "five_hour": 0.0},
+        "agy-sonnet-3p": {"weekly": 0.0, "five_hour": 0.0, "resets_in_s": 4 * DAY},
     }
     assert poolguard.recommend(cfg, mid_usage) == "agy-sonnet-3p"
     verdict = poolguard.judge_pool(cfg, mid_usage, "agy-gemini")
@@ -1112,7 +1112,7 @@ def test_workflow_3p_reservations(
     from safo import router, router_activity, router_guard, router_telemetry
 
     reading = make_reading("agy-sonnet-3p", weekly_used=3)
-    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda: {"agy-sonnet-3p": reading})
+    monkeypatch.setattr(multipool, "read_antigravity_usage", lambda *_a, **_kw: {"agy-sonnet-3p": reading})
     monkeypatch.setattr(router, "settings", lambda: {"max_concurrent_3p": 2})
     monkeypatch.setattr(router_activity, "_folder", lambda: tmp_path)
     monkeypatch.setattr(router_telemetry, "record", lambda **kwargs: None)
