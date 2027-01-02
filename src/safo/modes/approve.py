@@ -27,7 +27,7 @@ from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 
-from safo import askgate, askpass, gemini, geminisign, hooks, keyapproval
+from safo import askgate, askpass, gemini, geminisign, hooks, key_enroll_ux, keyapproval
 from safo.agentsfile import approval_method_source, load_with_base
 from safo.broker.records import parse_stamp
 from safo.context import LocalContext
@@ -186,6 +186,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "key_command",
         nargs="?",
         type=lease_cli.key_command_or_id,
+        help="keys setup | list | add | revoke | remove, approval method or lease ID",
     )
     parser.add_argument("key_label", nargs="?")
     parser.add_argument("--list", action="store_true")
@@ -595,6 +596,7 @@ def _apply_script(
     label: str,
     fingerprint: str,
     expected: str,
+    action: str = "update trust file",
 ) -> int:
     if args.print_script:
         ctx.out.write(content)
@@ -612,8 +614,16 @@ def _apply_script(
         require_controlling_tty=True,
         terminal_check=_terminal_available,
     )
-    ctx.say(f"Change {label} {fingerprint} in {target}; backup: {backup}")
-    ctx.out.write(content)
+    ctx.out.write(
+        key_enroll_ux.format_apply_summary(
+            action=action,
+            target=target,
+            expected_sha256=expected,
+            backup=backup,
+            label=label,
+            fingerprint=fingerprint,
+        )
+    )
     ctx.out.flush()
     ctx.say("Type yes to apply:")
     ctx.out.flush()
@@ -740,6 +750,12 @@ echo 'read-back verified'
 """
 
 
+def _floor_policy_payload(models: frozenset[str]) -> tuple[bytes, str]:
+    """Return canonical policy JSON bytes and their SHA-256 hex digest."""
+    content = (json.dumps({"version": 1, "method_floor": "key", "gated_models": sorted(models)}) + "\n").encode()
+    return content, hashlib.sha256(content).hexdigest()
+
+
 def _floor_script(
     target: Path,
     before: str | None,
@@ -748,9 +764,8 @@ def _floor_script(
     revoked_digest: str | None = None,
 ) -> str:
     """Build a reviewable policy replacement transaction."""
-    content = (json.dumps({"version": 1, "method_floor": "key", "gated_models": sorted(models)}) + "\n").encode()
+    content, after = _floor_policy_payload(models)
     encoded = base64.b64encode(content).decode()
-    after = hashlib.sha256(content).hexdigest()
     expected = before or "absent"
     trust_check = ""
     if roster_digest is not None and revoked_digest is not None:
@@ -1049,7 +1064,9 @@ def _add_key(ctx: LocalContext, args: argparse.Namespace, roster: geminisign.Ros
         raise ConfigError("key enrollment could not be prepared") from None
     if existing and not args.print_script:
         ctx.say(f"enrolling an existing key handle: its creation was not observed; {parsed.fingerprint}")
-    apply_result = _apply_script(ctx, args, content, hooks.MODEL_SIGNERS, backup_path, label, parsed.fingerprint, after)
+    apply_result = _apply_script(
+        ctx, args, content, hooks.MODEL_SIGNERS, backup_path, label, parsed.fingerprint, after, "enroll key"
+    )
     if args.bootstrap and not args.print_script:
         try:
             roster_bytes = geminisign.read_trust_file(hooks.MODEL_SIGNERS, 0, "allowed-signers file")
@@ -1144,7 +1161,9 @@ def _revoke_key(ctx: LocalContext, key: geminisign.Enrolled, args: argparse.Name
         )
     except (OSError, UnicodeError, ValueError, gemini.RefusedError):
         raise ConfigError("key revocation could not be prepared") from None
-    return _apply_script(ctx, args, content, hooks.MODEL_REVOKED, backup_path, key.label, key.fingerprint, after)
+    return _apply_script(
+        ctx, args, content, hooks.MODEL_REVOKED, backup_path, key.label, key.fingerprint, after, "revoke key"
+    )
 
 
 def _remove_key(ctx: LocalContext, key: geminisign.Enrolled, args: argparse.Namespace) -> int:
@@ -1182,7 +1201,9 @@ def _remove_key(ctx: LocalContext, key: geminisign.Enrolled, args: argparse.Name
         )
     except (OSError, UnicodeError, ValueError, gemini.RefusedError):
         raise ConfigError("key removal could not be prepared") from None
-    return _apply_script(ctx, args, content, hooks.MODEL_SIGNERS, backup_path, key.label, key.fingerprint, after)
+    return _apply_script(
+        ctx, args, content, hooks.MODEL_SIGNERS, backup_path, key.label, key.fingerprint, after, "remove key"
+    )
 
 
 NO_FLOOR_NOTE = (
@@ -2142,8 +2163,16 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
             except OSError as exc:
                 raise ConfigError(f"cannot read trust roster: {exc}") from None
             content = _floor_script(target, before, models, *trust_before)
+        _, expected_policy_sha256 = _floor_policy_payload(models)
         ctx.say(f"Create key policy floor in {target}")
-        ctx.out.write(content)
+        ctx.out.write(
+            key_enroll_ux.format_apply_summary(
+                action="set approval policy floor",
+                target=target,
+                expected_sha256=expected_policy_sha256,
+                backup=str(target.parent),
+            )
+        )
         ctx.out.flush()
         ctx.say("Type yes to apply:")
         ctx.out.flush()
@@ -2207,6 +2236,10 @@ def run(ctx: LocalContext, args: argparse.Namespace) -> int:
     if args.challenge == "doctor":
         return _doctor(ctx, args)
     if args.challenge == "keys":
+        if args.key_command == "setup":
+            from safo.key_enroll_ux import setup_keys
+
+            return setup_keys(ctx, args)
         if args.key_command not in ("list", "add", "revoke", "remove") or args.list or args.gui or args.no_gui:
             raise ConfigError("use approve keys list")
         if args.bootstrap and args.key_command != "add":
